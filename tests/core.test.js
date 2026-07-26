@@ -3,11 +3,26 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
+  createId,
   getSegmentPlaybackAction,
   getVisibleWaveRange,
   normalizeSegments,
   shouldActivateSegmentCard,
 } = require("../static/core.js");
+
+test("公网 HTTP 缺少 randomUUID 时使用随机字节生成片段 ID", () => {
+  const id = createId({
+    getRandomValues(bytes) {
+      bytes.fill(0);
+      return bytes;
+    },
+  });
+  assert.equal(id, "00000000-0000-4000-8000-000000000000");
+});
+
+test("安全上下文优先使用浏览器原生 randomUUID", () => {
+  assert.equal(createId({ randomUUID: () => "native-uuid" }), "native-uuid");
+});
 
 test("再次点击正在播放的同一片段会暂停", () => {
   assert.equal(getSegmentPlaybackAction("clip-1", "clip-1", false), "pause");

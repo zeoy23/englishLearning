@@ -2,6 +2,7 @@
 
 const $ = (selector) => document.querySelector(selector);
 const {
+  createId,
   getSegmentPlaybackAction,
   getVisibleWaveRange,
   normalizeSegments,
@@ -408,7 +409,7 @@ function mark() {
   const start = Math.min(markStart, audio.currentTime);
   const end = Math.max(markStart, audio.currentTime);
   segments.push({
-    id: crypto.randomUUID(),
+    id: createId(),
     start,
     end,
     text: "",
@@ -646,7 +647,7 @@ async function transcribe() {
     }
     if (!segments.length) {
       segments = payload.segments.map((item) => ({
-        id: crypto.randomUUID(),
+        id: createId(),
         start: Number(item.start),
         end: Number(item.end),
         text: String(item.text).trim(),
