@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="上传英语音频，盲听标记、分段循环，再揭晓转写文字。"
+    />
+    <title>听见英语 · 分段跟读</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <button
+        id="library-toggle"
+        class="brand"
+        type="button"
+        aria-label="打开音频资料库"
+        aria-controls="audio-library"
+        aria-expanded="false"
+      >
+        <span class="brand-mark" aria-hidden="true">〽</span>
+        <span>听见英语</span>
+      </button>
+      <div class="mode-pill"><span></span>盲听模式</div>
+    </header>
+
+    <div id="library-scrim" class="library-scrim" hidden></div>
+    <aside
+      id="audio-library"
+      class="audio-library"
+      aria-label="音频资料库"
+      aria-hidden="true"
+    >
+      <div class="library-heading">
+        <div>
+          <p class="eyebrow">YOUR AUDIO</p>
+          <h2>音频资料库</h2>
+        </div>
+        <button id="library-close" class="icon-button" type="button" aria-label="关闭资料库">
+          ×
+        </button>
+      </div>
+      <p class="library-copy">导入过的音频会保存在当前浏览器，点击即可继续练习。</p>
+      <button id="library-upload" class="library-upload" type="button">＋ 导入新音频</button>
+      <div id="library-list" class="library-list"></div>
+      <p id="library-storage" class="library-storage"></p>
+    </aside>
+
+    <main class="workspace">
+      <section class="intro">
+        <div>
+          <p class="eyebrow">LISTEN · MARK · SHADOW</p>
+          <h1>先让耳朵听见，<br />再让眼睛确认。</h1>
+          <p class="intro-copy">
+            播放时按下标记，第一次是起点，第二次是终点。每一小段都可以单独循环。
+          </p>
+        </div>
+        <div class="intro-actions">
+          <input id="file-input" class="sr-only" type="file" accept="audio/*,.mp3" />
+          <button id="upload-button" class="secondary" type="button">＋ 上传 MP3</button>
+          <button id="transcribe-button" class="secondary" type="button" disabled>
+            <span>文</span> 语音转文字
+          </button>
+        </div>
+      </section>
+
+      <section id="player-card" class="player-card">
+        <div class="file-row">
+          <div class="file-meta">
+            <span class="file-icon" aria-hidden="true">♫</span>
+            <div>
+              <strong id="file-name">还没有音频</strong>
+              <span id="file-detail">MP3、M4A 或 WAV</span>
+            </div>
+          </div>
+          <span class="save-state">仅保存在这台设备</span>
+        </div>
+
+        <div class="wave-wrap">
+          <div class="wave-toolbar">
+            <span id="wave-range">拖动波形左右查看</span>
+            <div class="wave-zoom" aria-label="波形缩放">
+              <button id="zoom-out" type="button" aria-label="缩小波形">−</button>
+              <span>波形缩放</span>
+              <button id="zoom-in" type="button" aria-label="放大波形">＋</button>
+            </div>
+          </div>
+          <div id="wave-scroll" class="wave-scroll">
+            <div id="wave-track" class="wave-track">
+              <canvas
+                id="waveform"
+                class="waveform"
+                tabindex="0"
+                aria-label="音频波形，可左右拖动查看，点击可跳转"
+              ></canvas>
+            </div>
+          </div>
+          <button id="empty-upload" class="empty-wave" type="button">
+            点击这里上传第一段音频
+          </button>
+        </div>
+
+        <audio id="audio" preload="metadata"></audio>
+
+        <div class="timeline">
+          <strong id="current-time">00:00.0</strong>
+          <span id="duration">00:00.0</span>
+        </div>
+
+        <div class="controls">
+          <button id="back-button" class="round" type="button" disabled aria-label="后退五秒">
+            ↶<small>5</small>
+          </button>
+          <button id="play-button" class="play" type="button" aria-label="播放">▶</button>
+          <button id="forward-button" class="round" type="button" disabled aria-label="前进五秒">
+            ↷<small>5</small>
+          </button>
+          <div class="divider"></div>
+          <label class="rate">
+            <span>速度</span>
+            <select id="playback-rate">
+              <option value="0.6">0.6×</option>
+              <option value="0.75">0.75×</option>
+              <option value="0.9">0.9×</option>
+              <option value="1" selected>1.0×</option>
+              <option value="1.25">1.25×</option>
+            </select>
+          </label>
+          <button id="loop-button" class="loop active" type="button" aria-pressed="true">
+            ↻ 片段循环
+          </button>
+        </div>
+
+        <div class="mark-zone">
+          <button id="mark-button" class="mark" type="button">
+            <span id="mark-symbol">●</span>
+            <span>
+              <strong id="mark-title">标记这一刻</strong>
+              <small id="mark-help">第一次点击：记录起点</small>
+            </span>
+          </button>
+          <span class="shortcut">快捷键 M</span>
+        </div>
+      </section>
+
+      <div id="status" class="status" role="status">
+        <span aria-hidden="true">i</span>
+        <p>上传一段英语音频，开始第一次盲听</p>
+      </div>
+
+      <section class="segments-section">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">YOUR CLIPS</p>
+            <h2>跟读片段</h2>
+          </div>
+          <div class="segment-heading-actions">
+            <button
+              id="favorites-filter"
+              class="favorites-filter"
+              type="button"
+              aria-pressed="false"
+              hidden
+            >
+              ♡ 只看收藏
+            </button>
+            <span id="segment-summary"></span>
+          </div>
+        </div>
+        <div id="segments"></div>
+      </section>
+
+      <footer>
+        音频、分段和文字默认只保存在当前浏览器。部署服务器前不会上传。
+      </footer>
+    </main>
+
+    <template id="empty-template">
+      <div class="empty-segments">
+        <span class="empty-number">01</span>
+        <div>
+          <strong>你的第一个片段会出现在这里</strong>
+          <p>比如播放到 01:46 点击一次，播放到 01:53 再点击一次。</p>
+        </div>
+      </div>
+    </template>
+
+    <script src="/static/core.js" defer></script>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>
