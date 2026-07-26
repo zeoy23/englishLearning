@@ -32,13 +32,17 @@ const favoritesFilter = $("#favorites-filter");
 const library = $("#audio-library");
 const libraryScrim = $("#library-scrim");
 const libraryToggle = $("#library-toggle");
+const loginScreen = $("#login-screen");
+const loginForm = $("#login-form");
+const loginPassword = $("#login-password");
+const loginButton = $("#login-button");
+const loginStatus = $("#login-status");
+const legacyMigrateButton = $("#legacy-migrate");
 
 const DB_NAME = "tingjian-english";
 const DB_VERSION = 2;
 const AUDIO_STORE = "audio";
 const PROJECT_STORE = "projects";
-const LAST_PROJECT = "tingjian:last-project";
-const WAVE_ZOOM = "tingjian:wave-zoom";
 const MIN_PIXELS_PER_SECOND = 12;
 const MAX_PIXELS_PER_SECOND = 72;
 
@@ -46,6 +50,7 @@ let audioUrl = "";
 let audioBlob = null;
 let fileName = "";
 let projectId = "";
+let projectRevision = 0;
 let duration = 0;
 let peaks = [];
 let segments = [];
@@ -54,12 +59,12 @@ let activeSegmentId = null;
 let loopEnabled = true;
 let favoritesOnly = false;
 let revealed = new Set();
-let pixelsPerSecond = Math.min(
-  MAX_PIXELS_PER_SECOND,
-  Math.max(MIN_PIXELS_PER_SECOND, Number(localStorage.getItem(WAVE_ZOOM)) || 32),
-);
+let pixelsPerSecond = 32;
 let loadVersion = 0;
-let persistTimer = 0;
+let saveTimer = 0;
+let pendingSave = null;
+let saveLoop = null;
+let initialized = false;
 let followPlayhead = true;
 let wavePointer = null;
 let drawFrame = 0;
@@ -83,11 +88,66 @@ function setStatus(message) {
   $("#status p").textContent = message;
 }
 
+class ApiError extends Error {
+  constructor(message, status, detail = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+function detailMessage(detail, fallback) {
+  if (typeof detail === "string" && detail) return detail;
+  if (detail && typeof detail.message === "string") return detail.message;
+  return fallback;
+}
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.json !== undefined) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, {
+    ...options,
+    headers,
+    body: options.json === undefined ? options.body : JSON.stringify(options.json),
+    credentials: "same-origin",
+  });
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    if (response.status === 401) showLogin("登录已失效，请重新登录");
+    throw new ApiError(
+      detailMessage(payload?.detail, `请求失败（${response.status}）`),
+      response.status,
+      payload?.detail,
+    );
+  }
+  return payload;
+}
+
+function showLogin(message = "") {
+  audio.pause();
+  closeLibrary({ restoreFocus: false });
+  loginScreen.hidden = false;
+  loginStatus.textContent = message;
+  window.setTimeout(() => loginPassword.focus(), 0);
+}
+
+function hideLogin() {
+  loginScreen.hidden = true;
+  loginStatus.textContent = "";
+  loginPassword.value = "";
+}
+
 function segmentKey(id) {
   return `tingjian:segments:${id}`;
 }
 
-function openDatabase() {
+function openLegacyDatabase() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
@@ -104,11 +164,11 @@ function openDatabase() {
   });
 }
 
-async function runStoreRequest(storeName, mode, operation) {
-  const database = await openDatabase();
+async function runLegacyStoreRequest(storeName, operation) {
+  const database = await openLegacyDatabase();
   try {
     return await new Promise((resolve, reject) => {
-      const transaction = database.transaction(storeName, mode);
+      const transaction = database.transaction(storeName, "readonly");
       const request = operation(transaction.objectStore(storeName));
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
@@ -117,26 +177,6 @@ async function runStoreRequest(storeName, mode, operation) {
   } finally {
     database.close();
   }
-}
-
-function storeAudio(record) {
-  return runStoreRequest(AUDIO_STORE, "readwrite", (store) => store.put(record));
-}
-
-function restoreAudio(id) {
-  return runStoreRequest(AUDIO_STORE, "readonly", (store) => store.get(id));
-}
-
-function listAudio() {
-  return runStoreRequest(AUDIO_STORE, "readonly", (store) => store.getAll());
-}
-
-function restoreProject(id) {
-  return runStoreRequest(PROJECT_STORE, "readonly", (store) => store.get(id));
-}
-
-function storeProject(record) {
-  return runStoreRequest(PROJECT_STORE, "readwrite", (store) => store.put(record));
 }
 
 function readLegacySegments(id) {
@@ -151,38 +191,57 @@ function readLegacySegments(id) {
 
 function persistSegments({ immediate = false } = {}) {
   if (!projectId) return;
-  const id = projectId;
-  const snapshot = normalizeSegments(segments);
-  localStorage.setItem(segmentKey(id), JSON.stringify(snapshot));
-  window.clearTimeout(persistTimer);
-  const save = () => {
-    storeProject({
-      id,
-      segments: snapshot,
-      duration,
-      updatedAt: Date.now(),
-      lastOpenedAt: Date.now(),
-    }).catch(() => setStatus("片段已保留在本地备用存储，资料库同步暂时失败"));
+  pendingSave = {
+    projectId,
+    revision: projectRevision,
+    duration,
+    segments: normalizeSegments(segments),
   };
-  if (immediate) save();
-  else persistTimer = window.setTimeout(save, 180);
+  window.clearTimeout(saveTimer);
+  if (immediate) void flushProjectSave();
+  else saveTimer = window.setTimeout(() => void flushProjectSave(), 240);
 }
 
-async function loadProjectSegments(id, audioRecord) {
-  const storedProject = await restoreProject(id);
-  const legacySegments = readLegacySegments(id);
-  const source = legacySegments ?? storedProject?.segments ?? audioRecord?.segments ?? [];
-  const migrated = normalizeSegments(source);
-  if (!storedProject || legacySegments !== null || audioRecord?.segments) {
-    await storeProject({
-      id,
-      segments: migrated,
-      duration: Number(storedProject?.duration) || 0,
-      updatedAt: Date.now(),
-      lastOpenedAt: Date.now(),
-    });
-  }
-  return migrated;
+async function flushProjectSave() {
+  window.clearTimeout(saveTimer);
+  if (saveLoop) return saveLoop;
+  saveLoop = (async () => {
+    while (pendingSave) {
+      const snapshot = pendingSave;
+      pendingSave = null;
+      $("#save-state").textContent = "正在保存…";
+      try {
+        const payload = await api(`/api/projects/${encodeURIComponent(snapshot.projectId)}/state`, {
+          method: "PUT",
+          json: {
+            revision: snapshot.revision,
+            duration: snapshot.duration,
+            segments: snapshot.segments,
+          },
+        });
+        if (snapshot.projectId === projectId) {
+          projectRevision = Number(payload.project.revision);
+        }
+        if (pendingSave?.projectId === snapshot.projectId) {
+          pendingSave.revision = Number(payload.project.revision);
+        }
+        $("#save-state").textContent = "已保存到私人服务器";
+      } catch (error) {
+        $("#save-state").textContent = "尚未保存";
+        if (error instanceof ApiError && error.status === 409) {
+          pendingSave = null;
+          setStatus("这段音频已在另一台设备更新。请从资料库重新打开，避免覆盖新内容");
+        } else {
+          pendingSave = snapshot;
+          setStatus(error instanceof Error ? `保存失败：${error.message}` : "保存失败，请检查网络");
+        }
+        break;
+      }
+    }
+  })().finally(() => {
+    saveLoop = null;
+  });
+  return saveLoop;
 }
 
 function requestWaveDraw() {
@@ -325,15 +384,33 @@ async function decodeWaveform(blob, version) {
   }
 }
 
-async function setCurrentAudio(blob, name, id, { save = true, record = null } = {}) {
+async function fetchProjectAudio(project) {
+  const response = await fetch(`/api/projects/${encodeURIComponent(project.id)}/audio`, {
+    credentials: "same-origin",
+  });
+  if (response.status === 401) {
+    showLogin("登录已失效，请重新登录");
+    throw new ApiError("请先登录", 401);
+  }
+  if (!response.ok) throw new ApiError("没有成功读取服务器上的音频", response.status);
+  return response.blob();
+}
+
+async function setCurrentProject(project, suppliedBlob = null) {
+  await flushProjectSave();
+  if (pendingSave) {
+    throw new Error("当前音频还有内容没有保存，请恢复网络后再切换");
+  }
   const version = ++loadVersion;
   audio.pause();
   if (audioUrl) URL.revokeObjectURL(audioUrl);
+  const blob = suppliedBlob || (await fetchProjectAudio(project));
   audioUrl = URL.createObjectURL(blob);
   audioBlob = blob;
-  fileName = name;
-  projectId = id;
-  duration = 0;
+  fileName = project.name || "未命名音频";
+  projectId = project.id;
+  projectRevision = Number(project.revision) || 0;
+  duration = Number(project.duration) || 0;
   peaks = [];
   markStart = null;
   activeSegmentId = null;
@@ -342,30 +419,18 @@ async function setCurrentAudio(blob, name, id, { save = true, record = null } = 
   waveScroll.scrollLeft = 0;
   followPlayhead = true;
 
-  const existingRecord = record || (await restoreAudio(id));
-  if (save) {
-    await storeAudio({
-      id,
-      name,
-      type: blob.type || existingRecord?.type || "audio/mpeg",
-      size: blob.size,
-      blob,
-      importedAt: existingRecord?.importedAt || Date.now(),
-    });
-  }
-  segments = await loadProjectSegments(id, existingRecord);
+  segments = normalizeSegments(project.segments);
   audio.src = audioUrl;
-  $("#file-name").textContent = name;
+  $("#file-name").textContent = fileName;
+  $("#duration").textContent = formatTime(duration, true);
   uploadButton.textContent = "＋ 导入音频";
   emptyUpload.hidden = true;
   transcribeButton.disabled = false;
   backButton.disabled = false;
   forwardButton.disabled = false;
-  localStorage.setItem(LAST_PROJECT, id);
   updateMarkButton();
   renderSegments();
   updateWaveGeometry();
-  persistSegments({ immediate: true });
   void decodeWaveform(blob, version);
   void refreshLibrary();
 }
@@ -391,7 +456,7 @@ function ensureTimeVisible(time, center = false) {
 }
 
 function mark() {
-  if (!audioBlob) {
+  if (!projectId) {
     fileInput.click();
     return;
   }
@@ -633,18 +698,15 @@ function renderSegments() {
 }
 
 async function transcribe() {
-  if (!audioBlob || transcribeButton.disabled) return;
+  if (!projectId || transcribeButton.disabled) return;
   transcribeButton.disabled = true;
   transcribeButton.textContent = "正在转写…";
   setStatus("正在转写整段音频，已有分段不会被改变…");
   try {
-    const data = new FormData();
-    data.append("audio", audioBlob, fileName || "audio.mp3");
-    const response = await fetch("/api/transcribe", { method: "POST", body: data });
-    const payload = await response.json();
-    if (!response.ok || !Array.isArray(payload.segments)) {
-      throw new Error(payload.detail || "转写失败");
-    }
+    const payload = await api(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
+      method: "POST",
+    });
+    if (!Array.isArray(payload.segments)) throw new Error("转写结果格式不正确");
     if (!segments.length) {
       segments = payload.segments.map((item) => ({
         id: createId(),
@@ -695,80 +757,116 @@ function closeLibrary({ restoreFocus = true } = {}) {
 async function refreshLibrary() {
   const list = $("#library-list");
   try {
-    const records = await listAudio();
-    const enriched = await Promise.all(
-      records.map(async (record) => ({
-        record,
-        project: await restoreProject(record.id),
-      })),
-    );
-    enriched.sort(
-      (a, b) =>
-        Number(b.project?.lastOpenedAt || b.record.importedAt || 0) -
-        Number(a.project?.lastOpenedAt || a.record.importedAt || 0),
-    );
+    const payload = await api("/api/projects");
+    const projects = Array.isArray(payload.projects) ? payload.projects : [];
     list.replaceChildren();
-    if (!enriched.length) {
+    if (!projects.length) {
       const empty = document.createElement("div");
       empty.className = "library-empty";
-      empty.innerHTML = "<strong>还没有音频</strong><span>导入后会自动出现在这里。</span>";
+      empty.innerHTML = "<strong>服务器上还没有音频</strong><span>导入后，手机和电脑都能看到。</span>";
       list.append(empty);
     }
-    enriched.forEach(({ record, project }) => {
+    projects.forEach((project) => {
+      const entry = document.createElement("div");
+      entry.className = "library-entry";
       const item = document.createElement("button");
       item.type = "button";
-      item.className = `library-item${record.id === projectId ? " active" : ""}`;
+      item.className = `library-item${project.id === projectId ? " active" : ""}`;
       const icon = document.createElement("span");
       icon.className = "library-item-icon";
-      icon.textContent = record.id === projectId ? "▶" : "♫";
+      icon.textContent = project.id === projectId ? "▶" : "♫";
       const copy = document.createElement("span");
       copy.className = "library-item-copy";
       const name = document.createElement("strong");
-      name.textContent = record.name || "未命名音频";
-      const favoriteCount = normalizeSegments(project?.segments).filter(
-        (segment) => segment.favorite,
-      ).length;
+      name.textContent = project.name || "未命名音频";
       const meta = document.createElement("small");
       meta.textContent = [
-        formatBytes(Number(record.size || record.blob?.size)),
-        `${normalizeSegments(project?.segments).length} 个片段`,
-        favoriteCount ? `${favoriteCount} 个收藏` : "",
+        formatBytes(Number(project.size)),
+        `${Number(project.segmentCount) || 0} 个片段`,
+        Number(project.favoriteCount) ? `${project.favoriteCount} 个收藏` : "",
       ]
         .filter(Boolean)
         .join(" · ");
       copy.append(name, meta);
       item.append(icon, copy);
       item.addEventListener("click", async () => {
-        if (record.id === projectId) {
-          closeLibrary();
-          return;
-        }
         closeLibrary({ restoreFocus: false });
-        setStatus(`正在打开 ${record.name}…`);
+        setStatus(`正在从服务器打开 ${project.name}…`);
         try {
-          await setCurrentAudio(record.blob, record.name, record.id, {
-            save: false,
-            record,
-          });
-          setStatus("已切换音频，上次的片段和收藏也已恢复");
-        } catch {
-          setStatus("没有成功打开这段音频，请重新导入");
+          const detail = await api(`/api/projects/${encodeURIComponent(project.id)}`);
+          await setCurrentProject(detail.project);
+          setStatus("已切换音频，服务器上的片段和收藏已恢复");
+        } catch (error) {
+          setStatus(error instanceof Error ? error.message : "没有成功打开这段音频");
         }
       });
-      list.append(item);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "library-item-delete";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `从资料库移除 ${project.name}`);
+      remove.addEventListener("click", async () => {
+        if (!window.confirm(`确定从资料库移除“${project.name}”吗？重新导入同一文件可以恢复。`)) {
+          return;
+        }
+        try {
+          if (project.id === projectId) {
+            await flushProjectSave();
+            if (pendingSave) throw new Error("当前内容尚未保存，暂时不能删除");
+          }
+          await api(`/api/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
+          if (project.id === projectId) resetCurrentProject();
+          await refreshLibrary();
+          setStatus("音频已从资料库移除");
+        } catch (error) {
+          setStatus(error instanceof Error ? error.message : "没有成功删除音频");
+        }
+      });
+      entry.append(item, remove);
+      list.append(entry);
     });
-    if (navigator.storage?.estimate) {
-      const estimate = await navigator.storage.estimate();
-      $("#library-storage").textContent =
-        estimate.usage && estimate.quota
-          ? `本地已用 ${formatBytes(estimate.usage)} / 可用约 ${formatBytes(estimate.quota)}`
-          : "音频仅保存在当前浏览器";
-    } else {
-      $("#library-storage").textContent = "音频仅保存在当前浏览器";
-    }
-  } catch {
+    const totalBytes = projects.reduce((total, project) => total + (Number(project.size) || 0), 0);
+    $("#library-storage").textContent = `私人服务器已保存 ${projects.length} 段音频 · ${formatBytes(
+      totalBytes,
+    ) || "0 KB"}`;
+  } catch (error) {
     list.innerHTML = '<div class="library-empty"><strong>资料库暂时无法读取</strong></div>';
+    if (!(error instanceof ApiError && error.status === 401)) {
+      $("#library-storage").textContent = error instanceof Error ? error.message : "";
+    }
   }
+}
+
+function resetCurrentProject() {
+  ++loadVersion;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = "";
+  audioBlob = null;
+  fileName = "";
+  projectId = "";
+  projectRevision = 0;
+  window.clearTimeout(saveTimer);
+  pendingSave = null;
+  duration = 0;
+  peaks = [];
+  segments = [];
+  markStart = null;
+  activeSegmentId = null;
+  revealed = new Set();
+  $("#file-name").textContent = "还没有音频";
+  $("#duration").textContent = formatTime(0, true);
+  $("#current-time").textContent = formatTime(0, true);
+  uploadButton.textContent = "＋ 上传 MP3";
+  emptyUpload.hidden = false;
+  transcribeButton.disabled = true;
+  backButton.disabled = true;
+  forwardButton.disabled = true;
+  updateMarkButton();
+  updateWaveGeometry();
+  renderSegments();
 }
 
 async function importSelectedAudio() {
@@ -778,16 +876,111 @@ async function importSelectedAudio() {
     setStatus("请选择 MP3、M4A、WAV 等音频文件");
     return;
   }
-  const id = `${file.name}:${file.size}:${file.lastModified}`;
-  setStatus("正在保存音频并读取波形…");
+  setStatus("正在上传并保存到私人服务器…");
   try {
-    await setCurrentAudio(file, file.name, id);
+    await flushProjectSave();
+    if (pendingSave) throw new Error("当前内容尚未保存，请恢复网络后再导入");
+    const data = new FormData();
+    data.append("audio", file, file.name);
+    const payload = await api("/api/projects", { method: "POST", body: data });
+    await setCurrentProject(payload.project, file);
     closeLibrary({ restoreFocus: false });
-    setStatus("音频已保存到资料库。先听，不要急着看文字");
-  } catch {
-    setStatus("没有成功保存这段音频，请检查浏览器存储空间后重试");
+    setStatus(
+      payload.duplicate
+        ? "服务器上已有这段音频，已打开原来的片段和收藏"
+        : "音频已保存到私人服务器。先听，不要急着看文字",
+    );
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "没有成功把音频保存到服务器");
   } finally {
     fileInput.value = "";
+  }
+}
+
+async function readLegacyData() {
+  if (!window.indexedDB) return [];
+  try {
+    if (typeof indexedDB.databases === "function") {
+      const databases = await indexedDB.databases();
+      if (!databases.some((database) => database.name === DB_NAME)) return [];
+    }
+    const [audioRecords, projectRecords] = await Promise.all([
+      runLegacyStoreRequest(AUDIO_STORE, (store) => store.getAll()),
+      runLegacyStoreRequest(PROJECT_STORE, (store) => store.getAll()),
+    ]);
+    const projects = new Map(projectRecords.map((project) => [project.id, project]));
+    return audioRecords
+      .filter((record) => record?.blob instanceof Blob)
+      .map((record) => ({ record, project: projects.get(record.id) || null }));
+  } catch {
+    return [];
+  }
+}
+
+async function refreshLegacyMigration() {
+  const records = await readLegacyData();
+  legacyMigrateButton.hidden = !records.length;
+  if (records.length) {
+    legacyMigrateButton.textContent = `迁移这个浏览器里的 ${records.length} 段旧音频`;
+  }
+}
+
+function deleteLegacyDatabase() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(DB_NAME);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("旧数据库仍被其他页面占用，请关闭其他标签页后重试"));
+  });
+}
+
+async function migrateLegacyData() {
+  const legacy = await readLegacyData();
+  if (!legacy.length) {
+    legacyMigrateButton.hidden = true;
+    return;
+  }
+  const approved = window.confirm(
+    `将把这个浏览器里的 ${legacy.length} 段旧音频和片段上传到私人服务器。全部成功后会删除浏览器旧副本，是否继续？`,
+  );
+  if (!approved) return;
+  legacyMigrateButton.disabled = true;
+  let migrated = 0;
+  try {
+    for (const { record, project } of legacy) {
+      legacyMigrateButton.textContent = `正在迁移 ${migrated + 1} / ${legacy.length}…`;
+      const data = new FormData();
+      data.append("audio", record.blob, record.name || "旧音频.mp3");
+      const created = await api("/api/projects", { method: "POST", body: data });
+      const legacySegments =
+        readLegacySegments(record.id) ?? project?.segments ?? record.segments ?? [];
+      const legacyDuration = Math.max(0, Number(project?.duration) || 0);
+      await api(`/api/projects/${encodeURIComponent(created.project.id)}/state`, {
+        method: "PUT",
+        json: {
+          revision: Number(created.project.revision) || 0,
+          duration: legacyDuration,
+          segments: normalizeSegments(legacySegments),
+        },
+      });
+      migrated += 1;
+    }
+    await deleteLegacyDatabase();
+    Object.keys(localStorage)
+      .filter((key) => key.startsWith("tingjian:"))
+      .forEach((key) => localStorage.removeItem(key));
+    legacyMigrateButton.hidden = true;
+    await refreshLibrary();
+    setStatus(`旧数据迁移完成：${migrated} 段音频已保存到服务器，本地旧副本已清理`);
+  } catch (error) {
+    setStatus(
+      `迁移在第 ${migrated + 1} 段停止：${
+        error instanceof Error ? error.message : "请检查网络后重试"
+      }。浏览器旧数据没有清理`,
+    );
+    await refreshLegacyMigration();
+  } finally {
+    legacyMigrateButton.disabled = false;
   }
 }
 
@@ -799,7 +992,6 @@ function changeWaveZoom(delta) {
     MAX_PIXELS_PER_SECOND,
     Math.max(MIN_PIXELS_PER_SECOND, pixelsPerSecond + delta),
   );
-  localStorage.setItem(WAVE_ZOOM, String(pixelsPerSecond));
   updateWaveGeometry();
   waveScroll.scrollLeft = Math.max(
     0,
@@ -811,6 +1003,7 @@ function changeWaveZoom(delta) {
 uploadButton.addEventListener("click", () => fileInput.click());
 emptyUpload.addEventListener("click", () => fileInput.click());
 $("#library-upload").addEventListener("click", () => fileInput.click());
+legacyMigrateButton.addEventListener("click", migrateLegacyData);
 transcribeButton.addEventListener("click", transcribe);
 markButton.addEventListener("click", mark);
 fileInput.addEventListener("change", importSelectedAudio);
@@ -824,7 +1017,7 @@ $("#library-close").addEventListener("click", () => closeLibrary());
 libraryScrim.addEventListener("click", () => closeLibrary());
 
 playButton.addEventListener("click", () => {
-  if (!audioBlob) {
+  if (!projectId) {
     fileInput.click();
   } else if (audio.paused) {
     activeSegmentId = null;
@@ -854,11 +1047,12 @@ $("#zoom-out").addEventListener("click", () => changeWaveZoom(-8));
 $("#zoom-in").addEventListener("click", () => changeWaveZoom(8));
 
 audio.addEventListener("loadedmetadata", () => {
+  const previousDuration = duration;
   duration = audio.duration || 0;
   $("#duration").textContent = formatTime(duration, true);
   updateWaveGeometry();
   renderSegments();
-  persistSegments();
+  if (Math.abs(duration - previousDuration) > 0.05) persistSegments();
 });
 audio.addEventListener("play", () => {
   playButton.textContent = "Ⅱ";
@@ -960,22 +1154,84 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
+async function initializeAuthorized() {
+  if (initialized) return;
+  initialized = true;
+  hideLogin();
+  renderSegments();
+  updateWaveGeometry();
+  try {
+    const payload = await api("/api/projects");
+    const projects = Array.isArray(payload.projects) ? payload.projects : [];
+    await refreshLibrary();
+    void refreshLegacyMigration();
+    if (projects.length) {
+      const detail = await api(`/api/projects/${encodeURIComponent(projects[0].id)}`);
+      await setCurrentProject(detail.project);
+      setStatus("已从私人服务器打开最近练习的音频");
+    } else {
+      setStatus("服务器资料库还是空的，导入一段英语音频开始练习");
+    }
+  } catch (error) {
+    initialized = false;
+    if (!(error instanceof ApiError && error.status === 401)) {
+      setStatus(error instanceof Error ? error.message : "没有成功读取服务器资料库");
+    }
+  }
+}
+
+loginForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  loginButton.disabled = true;
+  loginStatus.textContent = "正在登录…";
+  try {
+    await api("/api/login", {
+      method: "POST",
+      json: { password: loginPassword.value },
+    });
+    initialized = false;
+    await initializeAuthorized();
+  } catch (error) {
+    loginStatus.textContent = error instanceof Error ? error.message : "登录失败";
+    loginPassword.select();
+  } finally {
+    loginButton.disabled = false;
+  }
+});
+
+$("#logout-button").addEventListener("click", async () => {
+  await flushProjectSave();
+  if (pendingSave) {
+    setStatus("当前内容还没有保存，暂时不能退出登录");
+    return;
+  }
+  try {
+    await api("/api/logout", { method: "POST" });
+    initialized = false;
+    resetCurrentProject();
+    showLogin("已退出登录");
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "退出登录失败，请检查网络");
+  }
+});
+
 (async function initialize() {
   renderSegments();
   updateWaveGeometry();
-  void refreshLibrary();
-  const last = localStorage.getItem(LAST_PROJECT);
-  if (!last) return;
+  $("#connection-warning").hidden =
+    window.location.protocol === "https:" ||
+    ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
   try {
-    const record = await restoreAudio(last);
-    if (record) {
-      await setCurrentAudio(record.blob, record.name, record.id, {
-        save: false,
-        record,
-      });
-      setStatus("已恢复上次的练习，文字仍然保持隐藏");
+    const session = await api("/api/session");
+    $("#login-setup").hidden = Boolean(session.configured);
+    loginPassword.disabled = !session.configured;
+    loginButton.disabled = !session.configured;
+    if (session.authenticated) {
+      await initializeAuthorized();
+    } else {
+      showLogin(session.configured ? "" : "服务器尚未配置访问密码");
     }
-  } catch {
-    setStatus("没有恢复上次的音频，请从左上角资料库重新选择");
+  } catch (error) {
+    showLogin(error instanceof Error ? error.message : "无法连接服务器");
   }
 })();

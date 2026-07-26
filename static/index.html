@@ -8,9 +8,35 @@
       content="上传英语音频，盲听标记、分段循环，再揭晓转写文字。"
     />
     <title>听见英语 · 分段跟读</title>
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v=3" />
   </head>
   <body>
+    <section id="login-screen" class="login-screen" hidden>
+      <form id="login-form" class="login-card">
+        <span class="brand-mark login-mark" aria-hidden="true">〽</span>
+        <p class="eyebrow">PRIVATE LISTENING SPACE</p>
+        <h1>登录听见英语</h1>
+        <p class="login-copy">你的音频、片段、收藏和文字都保存在私人服务器。</p>
+        <label for="login-password">访问密码</label>
+        <input
+          id="login-password"
+          type="password"
+          autocomplete="current-password"
+          required
+          maxlength="500"
+        />
+        <button id="login-button" class="login-button" type="submit">登录</button>
+        <p id="login-status" class="login-status" role="status"></p>
+        <p id="login-setup" class="login-setup" hidden>
+          服务器尚未设置访问密码。请在服务器的 <code>.env</code> 中配置
+          <code>TINGJIAN_PASSWORD</code> 后重启。
+        </p>
+        <p id="connection-warning" class="connection-warning" hidden>
+          当前是公网 HTTP，密码和音频传输没有加密。请尽快配置 HTTPS。
+        </p>
+      </form>
+    </section>
+
     <header class="topbar">
       <button
         id="library-toggle"
@@ -42,10 +68,14 @@
           ×
         </button>
       </div>
-      <p class="library-copy">导入过的音频会保存在当前浏览器，点击即可继续练习。</p>
+      <p class="library-copy">导入过的音频会保存在私人服务器，手机和电脑登录后都能继续练习。</p>
       <button id="library-upload" class="library-upload" type="button">＋ 导入新音频</button>
+      <button id="legacy-migrate" class="legacy-migrate" type="button" hidden>
+        迁移这个浏览器里的旧数据
+      </button>
       <div id="library-list" class="library-list"></div>
       <p id="library-storage" class="library-storage"></p>
+      <button id="logout-button" class="logout-button" type="button">退出登录</button>
     </aside>
 
     <main class="workspace">
@@ -75,7 +105,7 @@
               <span id="file-detail">MP3、M4A 或 WAV</span>
             </div>
           </div>
-          <span class="save-state">仅保存在这台设备</span>
+          <span id="save-state" class="save-state">已保存到私人服务器</span>
         </div>
 
         <div class="wave-wrap">
@@ -173,7 +203,7 @@
       </section>
 
       <footer>
-        音频、分段和文字默认只保存在当前浏览器。部署服务器前不会上传。
+        音频、分段、收藏和文字保存在你的私人服务器。
       </footer>
     </main>
 
@@ -187,7 +217,7 @@
       </div>
     </template>
 
-    <script src="/static/core.js" defer></script>
-    <script src="/static/app.js" defer></script>
+    <script src="/static/core.js?v=3" defer></script>
+    <script src="/static/app.js?v=3" defer></script>
   </body>
 </html>
